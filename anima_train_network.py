@@ -583,6 +583,10 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
 
         if not self.is_swapping_blocks:
             dit = super().prepare_unet_with_accelerator(args, accelerator, unet)
+            # 在纯 BF16/FP16 LoRA 训练下无损合并冻结主干 Self-Attn QKV 与 Cross-Attn KV 为单 GEMM（零额外显存）
+            unwrapped_dit = accelerator.unwrap_model(dit)
+            if hasattr(unwrapped_dit, "fuse_frozen_attention_projections"):
+                unwrapped_dit.fuse_frozen_attention_projections()
         else:
             dit = unet
             dit = accelerator.prepare(dit, device_placement=[not self.is_swapping_blocks])

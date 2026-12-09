@@ -438,6 +438,55 @@ def torch_attention_op(q_B_S_H_D: torch.Tensor, k_B_S_H_D: torch.Tensor, v_B_S_H
     return result_B_S_HD
 
 
+def _extract_compatible_lora(proj: nn.Module):
+    """提取挂载在冻结 nn.Linear 上的标准 LoRAModule。
+
+    返回值: (is_compatible, lora_module_or_None)。
+    对可训练权重、FP8 量化层、TP 并行层、带 bias 层或非标准补丁返回 (False, None) 以安全跳过融合。
+    """
+    if not isinstance(proj, nn.Linear) or proj.bias is not None or proj.weight.requires_grad:
+        return False, None
+    if hasattr(proj, "fp8_scale") or proj.__class__.__name__ != "Linear":
+        return False, None
+    if "forward" not in proj.__dict__:
+        return True, None
+    lora_mod = getattr(proj.__dict__["forward"], "__self__", None)
+    if lora_mod is None:
+        return False, None
+    if (
+        getattr(lora_mod, "split_dims", None) is not None
+        or getattr(lora_mod, "ggpo_sigma", None) is not None
+        or not hasattr(lora_mod, "lora_down")
+        or not hasattr(lora_mod, "lora_up")
+        or not hasattr(lora_mod, "multiplier")
+        or not hasattr(lora_mod, "scale")
+    ):
+        return False, None
+    return True, lora_mod
+
+
+def _apply_lora_delta(lora_mod, x: torch.Tensor, org_forwarded: torch.Tensor) -> torch.Tensor:
+    """等价计算标准 LoRAModule 旁路增量，完整兼容 multiplier / scale / dropout / rank_dropout / module_dropout。"""
+    if lora_mod.module_dropout is not None and lora_mod.training:
+        if torch.rand(1) < lora_mod.module_dropout:
+            return org_forwarded
+    lx = lora_mod.lora_down(x)
+    if lora_mod.dropout is not None and lora_mod.training:
+        lx = F.dropout(lx, p=lora_mod.dropout)
+    if lora_mod.rank_dropout is not None and lora_mod.training:
+        mask = torch.rand((lx.size(0), lora_mod.lora_dim), device=lx.device) > lora_mod.rank_dropout
+        if len(lx.size()) == 3:
+            mask = mask.unsqueeze(1)
+        elif len(lx.size()) == 4:
+            mask = mask.unsqueeze(-1).unsqueeze(-1)
+        lx = lx * mask
+        scale = lora_mod.scale * (1.0 / (1.0 - lora_mod.rank_dropout))
+    else:
+        scale = lora_mod.scale
+    lx = lora_mod.lora_up(lx)
+    return org_forwarded + lx * (lora_mod.multiplier * scale)
+
+
 # Attention module for DiT
 class Attention(nn.Module):
     """Multi-head attention supporting both self-attention and cross-attention.
@@ -479,6 +528,11 @@ class Attention(nn.Module):
         self.output_dropout = nn.Dropout(dropout) if dropout > 1e-4 else nn.Identity()
 
         self.attn_op = torch_attention_op
+        self._fused_frozen_qkv = False
+        self._fused_frozen_kv = False
+        # 用普通 tuple 保存 LoRA 引用，避免被 nn.Module.__setattr__ 注册进子模块污染 state_dict
+        self._fused_qkv_loras = None
+        self._fused_kv_loras = None
 
         self._query_dim = query_dim
         self._context_dim = context_dim
@@ -499,16 +553,83 @@ class Attention(nn.Module):
             if hasattr(layer, "reset_parameters"):
                 layer.reset_parameters()
 
+    def fuse_frozen_projections(self) -> bool:
+        """合并冻结主干的 Q/K/V（Self-Attn）或 K/V（Cross-Attn）为单次连续 GEMM。
+
+        通过让原 q_proj/k_proj/v_proj.weight 共享合并缓冲区的视图切片，实现零额外显存开销，
+        且完整保留 LoRA 独立旁路与导出权重键名；数学上 100% 等价于分离投影。
+        """
+        if self.is_selfattn:
+            if self._fused_frozen_qkv:
+                return True
+            ok_q, lora_q = _extract_compatible_lora(self.q_proj)
+            ok_k, lora_k = _extract_compatible_lora(self.k_proj)
+            ok_v, lora_v = _extract_compatible_lora(self.v_proj)
+            if not (ok_q and ok_k and ok_v):
+                return False
+            wq, wk, wv = self.q_proj.weight.detach(), self.k_proj.weight.detach(), self.v_proj.weight.detach()
+            if not (wq.shape == wk.shape == wv.shape and wq.dtype == wk.dtype == wv.dtype and wq.device == wk.device == wv.device):
+                return False
+            d = wq.shape[0]
+            qkv_w = torch.cat([wq, wk, wv], dim=0).contiguous()
+            # 让原权重指向合并张量的连续视图，释放旧独立显存块，实现 0 MB 净增量
+            self.q_proj.weight.data = qkv_w[:d]
+            self.k_proj.weight.data = qkv_w[d : 2 * d]
+            self.v_proj.weight.data = qkv_w[2 * d :]
+            self.register_buffer("_qkv_weight", qkv_w, persistent=False)
+            self._fused_qkv_loras = (lora_q, lora_k, lora_v)
+            self._fused_frozen_qkv = True
+            return True
+
+        if self._fused_frozen_kv:
+            return True
+        ok_k, lora_k = _extract_compatible_lora(self.k_proj)
+        ok_v, lora_v = _extract_compatible_lora(self.v_proj)
+        if not (ok_k and ok_v):
+            return False
+        wk, wv = self.k_proj.weight.detach(), self.v_proj.weight.detach()
+        if not (wk.shape == wv.shape and wk.dtype == wv.dtype and wk.device == wv.device):
+            return False
+        d = wk.shape[0]
+        kv_w = torch.cat([wk, wv], dim=0).contiguous()
+        self.k_proj.weight.data = kv_w[:d]
+        self.v_proj.weight.data = kv_w[d:]
+        self.register_buffer("_kv_weight", kv_w, persistent=False)
+        self._fused_kv_loras = (lora_k, lora_v)
+        self._fused_frozen_kv = True
+        return True
+
     def compute_qkv(
         self,
         x: torch.Tensor,
         context: Optional[torch.Tensor] = None,
         rope_emb: Optional[torch.Tensor] = None,
     ) -> tuple:
-        q = self.q_proj(x)
-        context = x if context is None else context
-        k = self.k_proj(context)
-        v = self.v_proj(context)
+        if self._fused_frozen_qkv and self.is_selfattn and context is None:
+            # 冻结主干 Self-Attn 走 1 次合并 [3D, D] GEMM，再叠加各自 LoRA 增量
+            q, k, v = F.linear(x, self._qkv_weight).chunk(3, dim=-1)
+            lora_q, lora_k, lora_v = self._fused_qkv_loras
+            if lora_q is not None:
+                q = _apply_lora_delta(lora_q, x, q)
+            if lora_k is not None:
+                k = _apply_lora_delta(lora_k, x, k)
+            if lora_v is not None:
+                v = _apply_lora_delta(lora_v, x, v)
+        elif self._fused_frozen_kv and (not self.is_selfattn):
+            q = self.q_proj(x)
+            ctx_in = x if context is None else context
+            # 冻结主干 Cross-Attn K/V 走 1 次合并 [2D, C] GEMM，再叠加各自 LoRA 增量
+            k, v = F.linear(ctx_in, self._kv_weight).chunk(2, dim=-1)
+            lora_k, lora_v = self._fused_kv_loras
+            if lora_k is not None:
+                k = _apply_lora_delta(lora_k, ctx_in, k)
+            if lora_v is not None:
+                v = _apply_lora_delta(lora_v, ctx_in, v)
+        else:
+            q = self.q_proj(x)
+            context = x if context is None else context
+            k = self.k_proj(context)
+            v = self.v_proj(context)
         # 使用原生张量视图 unflatten 替代 einops.rearrange，消除每层高频字符串解析开销
         q = q.unflatten(-1, (self.n_heads, self.head_dim))
         k = k.unflatten(-1, (self.n_heads, self.head_dim))
@@ -1421,6 +1542,27 @@ class MiniTrainDIT(nn.Module):
             block.self_attn.attn_op = attn_op
             block.cross_attn.attn_op = attn_op
 
+    def fuse_frozen_attention_projections(self) -> int:
+        """在纯 BF16/FP16 LoRA 训练下合并所有 DiT Block 冻结主干的 Self-Attn QKV 与 Cross-Attn KV。
+
+        必须在模型移至最终设备且 network.apply_to(...) 完成后、compile_blocks() 之前调用；
+        启用 FP8 或 block swap 时自动跳过，零额外显存且数学 100% 等价。
+        """
+        if getattr(self, "_anima_fp8_applied", False) or (self.blocks_to_swap is not None and self.blocks_to_swap > 0):
+            return 0
+        fused_count = 0
+        for block in self.blocks:
+            if block.self_attn.fuse_frozen_projections():
+                fused_count += 1
+            if block.cross_attn.fuse_frozen_projections():
+                fused_count += 1
+        if fused_count > 0:
+            logger.info(
+                f"[Anima BF16] 已无损融合 {fused_count} 组冻结主干 Attention 投影 "
+                f"(Self-Attn QKV + Cross-Attn KV，零额外显存、LoRA 键名不变)。"
+            )
+        return fused_count
+
     def compile_blocks(
         self,
         backend: str = "inductor",
@@ -1591,15 +1733,37 @@ class MiniTrainDIT(nn.Module):
         """
         # Run LLM adapter inside forward for correct DDP gradient synchronization
         if t5_input_ids is not None and self.use_llm_adapter and hasattr(self, 'llm_adapter'):
-            crossattn_emb = self.llm_adapter(
-                source_hidden_states=crossattn_emb,
-                target_input_ids=t5_input_ids,
-                target_attention_mask=t5_attn_mask,
-                source_attention_mask=source_attention_mask,
+            # 当 llm_adapter 无可训练参数、未挂 LoRA 补丁且上游文本编码器未构建计算图时，
+            # 自动在 no_grad 下前向，避免 gradient_checkpointing 强设 prompt_embeds.requires_grad=True 引发无效反向传播
+            _adapter_frozen = (
+                crossattn_emb.grad_fn is None
+                and not any(p.requires_grad for p in self.llm_adapter.parameters())
+                and not any(
+                    _is_forward_patched(m)
+                    for m in self.llm_adapter.modules()
+                    if isinstance(m, nn.Linear)
+                )
             )
-            if t5_attn_mask is not None:
-                # 采用异步 masked_fill 替代布尔索引赋值，避免每步隐式触发 nonzero CPU-GPU 同步
-                crossattn_emb = crossattn_emb.masked_fill(~t5_attn_mask.bool().unsqueeze(-1), 0.0)
+            if _adapter_frozen:
+                with torch.no_grad():
+                    crossattn_emb = self.llm_adapter(
+                        source_hidden_states=crossattn_emb,
+                        target_input_ids=t5_input_ids,
+                        target_attention_mask=t5_attn_mask,
+                        source_attention_mask=source_attention_mask,
+                    )
+                    if t5_attn_mask is not None:
+                        crossattn_emb = crossattn_emb.masked_fill(~t5_attn_mask.bool().unsqueeze(-1), 0.0)
+            else:
+                crossattn_emb = self.llm_adapter(
+                    source_hidden_states=crossattn_emb,
+                    target_input_ids=t5_input_ids,
+                    target_attention_mask=t5_attn_mask,
+                    source_attention_mask=source_attention_mask,
+                )
+                if t5_attn_mask is not None:
+                    # 采用异步 masked_fill 替代布尔索引赋值，避免每步隐式触发 nonzero CPU-GPU 同步
+                    crossattn_emb = crossattn_emb.masked_fill(~t5_attn_mask.bool().unsqueeze(-1), 0.0)
 
         x_B_T_H_W_D, rope_emb_L_1_1_D, extra_pos_emb = self.prepare_embedded_sequence(
             x_B_C_T_H_W,
