@@ -106,3 +106,17 @@ def init_ipex():
             return
     except Exception as e:
         print("failed to initialize ipex:", e)
+
+
+def is_rocm() -> bool:
+    """判断当前是否处于 AMD ROCm/HIP 运行环境。"""
+    from library.rocm_utils import is_rocm as _is_rocm
+
+    return _is_rocm()
+
+
+def init_rocm() -> bool:
+    """初始化 AMD ROCm 运行时加速配置（非 ROCm 平台自动空操作）。"""
+    from library.rocm_utils import init_rocm as _init_rocm
+
+    return _init_rocm()

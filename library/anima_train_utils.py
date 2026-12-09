@@ -142,7 +142,56 @@ def add_anima_training_arguments(parser: argparse.ArgumentParser):
     parser.add_argument(
         "--flash_attn",
         action="store_true",
-        help="Use Flash Attention for DiT self/cross-attention (requires flash-attn package).",
+        help="Use Flash Attention for DiT self/cross-attention (ROCm uses native PyTorch Flash SDPA automatically).",
+    )
+    parser.add_argument(
+        "--fp8_scaled",
+        action="store_true",
+        default=None,
+        help="启用按张量缩放的 OCP FP8 (float8_e4m3fn) + 硬件 torch._scaled_mm 冻结主干加速（RDNA 4 / SM89+ 配合 --fp8_base 默认开启）。",
+    )
+    parser.add_argument(
+        "--no_fp8_scaled",
+        action="store_true",
+        help="关闭 FP8 硬件 _scaled_mm，回退至带缩放 BF16 反量化路径。",
+    )
+    parser.add_argument(
+        "--fp8_bwd",
+        action="store_true",
+        help="配合 --fp8_base_unet 与 --fp8_scaled 时，对反向输入梯度 dX 同步启用 OCP float8_e5m2 硬件 _scaled_mm 加速。",
+    )
+    parser.add_argument(
+        "--gradient_checkpointing_ratio",
+        type=float,
+        default=1.0,
+        help="启用梯度检查点的 DiT Block 比例 (0.0~1.0，默认 1.0 全层开启；16GB 显存推荐 0.5 隔层检查点可提速约 15%)。",
+    )
+    parser.add_argument(
+        "--compile_blocks",
+        action="store_true",
+        help="对 Anima DiT 采用按 Block 粒度的 torch.compile(backend='inductor', dynamic=True)，适配多分辨率分桶。",
+    )
+    parser.add_argument(
+        "--rocm_tunable_op",
+        action="store_true",
+        help="启用 AMD ROCm PyTorch TunableOp GEMM 自动调优，并将调优结果持久化至 CSV 缓存。",
+    )
+    parser.add_argument(
+        "--rocm_tunable_op_file",
+        type=str,
+        default=None,
+        help="指定 ROCm TunableOp CSV 调优缓存文件路径（留空则自动存放于训练器本体 .Temp/rocm/tunableop/）。",
+    )
+    parser.add_argument(
+        "--rocm_tunable_op_max_duration",
+        type=int,
+        default=25,
+        help="ROCm TunableOp 单个 GEMM 形状的最大在线调优时长上限（毫秒，默认 25）。",
+    )
+    parser.add_argument(
+        "--rocm_tunable_op_offline_only",
+        action="store_true",
+        help="仅加载已有 TunableOp CSV 缓存并禁用在线扫描（需先运行 tools/rocm_pretune_gemm.py 生成缓存）。",
     )
     parser.add_argument(
         "--freeze_inserted_only_training",
@@ -729,7 +778,7 @@ def _sample_image_inference(
             target_attention_mask=t5_attn_mask,
             source_attention_mask=attn_mask,
         )
-        crossattn_emb[~t5_attn_mask.bool()] = 0
+        crossattn_emb = crossattn_emb.masked_fill(~t5_attn_mask.bool().unsqueeze(-1), 0.0)
     else:
         crossattn_emb = prompt_embeds
 
@@ -757,7 +806,7 @@ def _sample_image_inference(
                     target_attention_mask=neg_t5_am,
                     source_attention_mask=neg_am,
                 )
-                neg_crossattn_emb[~neg_t5_am.bool()] = 0
+                neg_crossattn_emb = neg_crossattn_emb.masked_fill(~neg_t5_am.bool().unsqueeze(-1), 0.0)
             else:
                 neg_crossattn_emb = neg_pe
 

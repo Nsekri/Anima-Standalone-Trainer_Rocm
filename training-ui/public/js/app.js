@@ -343,7 +343,7 @@ function populateConfig(config) {
   if (t.use_muon) {
     $("cfg-optimizer").value = "Muon";
   } else {
-    $("cfg-optimizer").value = t.optimizer_type || "AdamW8bit";
+    $("cfg-optimizer").value = t.optimizer_type || "AdamW";
   }
   $("cfg-lr-scheduler").value = t.lr_scheduler || "cosine";
   $("cfg-lr-warmup").value = t.lr_warmup_steps ?? 100;
@@ -408,8 +408,20 @@ function populateConfig(config) {
   $("cfg-workers").value = t.max_data_loader_n_workers ?? 4;
   $("cfg-grad-acc").value = t.gradient_accumulation_steps ?? 1;
   $("cfg-gradient-checkpointing").checked = t.gradient_checkpointing ?? true;
-  $("cfg-flash-attn").checked = t.flash_attn ?? false;
+  if ($("cfg-gc-ratio")) {
+    $("cfg-gc-ratio").value = String(t.gradient_checkpointing_ratio ?? 1.0);
+  }
+  $("cfg-flash-attn").checked = t.flash_attn ?? true;
   $("cfg-torch-compile").checked = t.torch_compile ?? false;
+  if ($("cfg-fp8-base-unet")) {
+    $("cfg-fp8-base-unet").checked = !!(t.fp8_base_unet || t.fp8_base);
+  }
+  if ($("cfg-fp8-bwd")) {
+    $("cfg-fp8-bwd").checked = !!(t.fp8_bwd && (t.fp8_base_unet || t.fp8_base));
+  }
+  if ($("cfg-rocm-tunable-op")) {
+    $("cfg-rocm-tunable-op").checked = t.rocm_tunable_op ?? false;
+  }
   $("cfg-lowram").checked = t.lowram ?? false;
   $("cfg-blocks-to-swap").value = t.blocks_to_swap ?? 0;
   // Activation offload mode
@@ -778,8 +790,18 @@ function gatherConfig() {
       gradient_accumulation_steps: safeInt($("cfg-grad-acc").value),
       max_grad_norm: 1.0,
       gradient_checkpointing: $("cfg-gradient-checkpointing").checked,
+      gradient_checkpointing_ratio: $("cfg-gc-ratio")
+        ? safeFloat($("cfg-gc-ratio").value, 1.0)
+        : 1.0,
       flash_attn: $("cfg-flash-attn").checked,
       torch_compile: $("cfg-torch-compile").checked,
+      fp8_base_unet: $("cfg-fp8-base-unet") ? $("cfg-fp8-base-unet").checked : false,
+      fp8_scaled: $("cfg-fp8-base-unet") ? $("cfg-fp8-base-unet").checked : false,
+      fp8_bwd:
+        $("cfg-fp8-base-unet") && $("cfg-fp8-base-unet").checked && $("cfg-fp8-bwd")
+          ? $("cfg-fp8-bwd").checked
+          : false,
+      rocm_tunable_op: $("cfg-rocm-tunable-op") ? $("cfg-rocm-tunable-op").checked : false,
       lowram: $("cfg-lowram").checked,
       blocks_to_swap: safeInt($("cfg-blocks-to-swap").value),
       ...($("cfg-activation-offload").value === "cpu" && {
@@ -1270,9 +1292,9 @@ function updateTrainingTypeUI(type) {
     if (isLora) {
       muonOption.disabled = true;
       if ($("cfg-optimizer").value === "Muon") {
-        $("cfg-optimizer").value = "AdamW8bit"; // fallback
+        $("cfg-optimizer").value = "AdamW"; // fallback
         updateOptimizerOptions();
-        showToast("Muon optimizer is not supported for LoRA training. Reverted to AdamW8bit.", "warning");
+        showToast("Muon optimizer is not supported for LoRA training. Reverted to AdamW.", "warning");
       }
     } else {
       muonOption.disabled = false;
@@ -2888,7 +2910,7 @@ async function loadGPUs() {
     container.innerHTML = "";
     if (gpus.length === 0) {
       container.innerHTML =
-        "<small>No NVIDIA GPUs detected (CPU only).</small>";
+        "<small>No GPUs detected (CPU only).</small>";
       return;
     }
     gpus.forEach((gpu) => {
@@ -3169,7 +3191,7 @@ async function loadGenGPUs() {
     const gpus = await api("/api/system/gpus");
     container.innerHTML = "";
     if (gpus.length === 0) {
-      container.innerHTML = "<small>No NVIDIA GPUs detected.</small>";
+      container.innerHTML = "<small>No GPUs detected.</small>";
       return;
     }
     gpus.forEach((gpu, i) => {

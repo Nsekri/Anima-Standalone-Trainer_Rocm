@@ -7,9 +7,12 @@ from typing import Any, Optional, Union
 
 import torch
 from accelerate import Accelerator
-from library.device_utils import init_ipex, clean_memory_on_device
+from library.device_utils import init_ipex, init_rocm, is_rocm, clean_memory_on_device
+from library.rocm_utils import configure_rocm_runtime
+from library import rocm_fp8
 
 init_ipex()
+init_rocm()
 
 from library import anima_models, anima_train_utils, anima_utils, strategy_anima, strategy_base, train_util
 import train_network
@@ -82,6 +85,28 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
             assert (
                 args.blocks_to_swap is None or args.blocks_to_swap == 0
             ), "blocks_to_swap is not supported with unsloth_offload_checkpointing"
+
+        # 应用 ROCm 运行时参数（Inductor 持久化图缓存、可选 TunableOp 等）
+        configure_rocm_runtime(args)
+
+        # Anima Per-Block 编译模式：在 ROCm 上将 --torch_compile 自动映射为按 Block 动态编译，
+        # 避免整图编译卡死及多长宽比分桶反复重编译。
+        want_block_compile = bool(
+            getattr(args, "compile_blocks", False)
+            or (getattr(args, "torch_compile", False) and is_rocm())
+        )
+        if want_block_compile:
+            if (args.blocks_to_swap is not None and args.blocks_to_swap > 0) or getattr(
+                args, "unsloth_offload_checkpointing", False
+            ):
+                logger.warning(
+                    "Per-Block torch.compile 与 --blocks_to_swap / --unsloth_offload_checkpointing 不兼容，已自动关闭编译优化。"
+                )
+                args.compile_blocks = False
+                args.torch_compile = False
+                args._anima_block_compiled = False
+            else:
+                args._anima_block_compiled = True
 
         # Attention: validate availability
         if getattr(args, 'flash_attn', False):
@@ -180,8 +205,36 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         )
         return self.text_encoding_strategy
 
+    def cast_unet(self, args):
+        # 启用 Anima 缩放 FP8 主干时，已按层精准设置 dtype，禁止基类做全局暴力转换
+        if getattr(args, "fp8_base", False) or getattr(args, "fp8_base_unet", False):
+            return False
+        return True
+
     def post_process_network(self, args, accelerator, network, text_encoders, unet):
-        pass
+        # 在 network.apply_to(...) 之前对冻结 DiT 大线性层应用 OCP FP8 缩放量化，
+        # 使 LoRAModule 自动包覆 FP8 加速后的 org_forward，而 LoRA 自身保持完整 BF16/FP32 精度。
+        if getattr(args, "fp8_base", False) or getattr(args, "fp8_base_unet", False):
+            compute_dtype = torch.float32
+            if args.mixed_precision == "bf16":
+                compute_dtype = torch.bfloat16
+            elif args.mixed_precision == "fp16":
+                compute_dtype = torch.float16
+
+            if getattr(args, "no_fp8_scaled", False):
+                use_scaled_mm = False
+            elif getattr(args, "fp8_scaled", None):
+                use_scaled_mm = True
+            else:
+                # 未显式指定时按硬件自动探测（RDNA 4 gfx1201 / SM89+ 自动启用 _scaled_mm）
+                use_scaled_mm = None
+
+            rocm_fp8.apply_anima_fp8_scaled(
+                unet,
+                compute_dtype=compute_dtype,
+                use_scaled_mm=use_scaled_mm,
+                use_fp8_bwd=bool(getattr(args, "fp8_bwd", False)),
+            )
 
     def prepare_text_encoder_grad_ckpt_workaround(self, index, text_encoder):
         # Qwen3Model uses embed_tokens, not text_model.embeddings (CLIP-specific)
@@ -336,11 +389,11 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
         # Unpack text encoder conditions
         prompt_embeds, attn_mask, t5_input_ids, t5_attn_mask = text_encoder_conds
 
-        # Move to device
-        prompt_embeds = prompt_embeds.to(accelerator.device, dtype=weight_dtype)
-        attn_mask = attn_mask.to(accelerator.device)
-        t5_input_ids = t5_input_ids.to(accelerator.device, dtype=torch.long)
-        t5_attn_mask = t5_attn_mask.to(accelerator.device)
+        # 配合 DataLoader(pin_memory=True) 使用非阻塞异步 H2D 传输
+        prompt_embeds = prompt_embeds.to(accelerator.device, dtype=weight_dtype, non_blocking=True)
+        attn_mask = attn_mask.to(accelerator.device, non_blocking=True)
+        t5_input_ids = t5_input_ids.to(accelerator.device, dtype=torch.long, non_blocking=True)
+        t5_attn_mask = t5_attn_mask.to(accelerator.device, non_blocking=True)
 
         # Create padding mask
         bs = latents.shape[0]
@@ -417,10 +470,12 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
 
         with torch.no_grad():
             if "latents" in batch and batch["latents"] is not None:
-                latents = typing.cast(torch.FloatTensor, batch["latents"].to(accelerator.device))
+                latents = typing.cast(torch.FloatTensor, batch["latents"].to(accelerator.device, non_blocking=True))
             else:
                 if args.vae_batch_size is None or len(batch["images"]) <= args.vae_batch_size:
-                    latents = self.encode_images_to_latents(args, vae, batch["images"].to(accelerator.device, dtype=vae_dtype))
+                    latents = self.encode_images_to_latents(
+                        args, vae, batch["images"].to(accelerator.device, dtype=vae_dtype, non_blocking=True)
+                    )
                 else:
                     chunks = [
                         batch["images"][i : i + args.vae_batch_size] for i in range(0, len(batch["images"]), args.vae_batch_size)
@@ -428,7 +483,9 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
                     list_latents = []
                     for chunk in chunks:
                         with torch.no_grad():
-                            chunk = self.encode_images_to_latents(args, vae, chunk.to(accelerator.device, dtype=vae_dtype))
+                            chunk = self.encode_images_to_latents(
+                                args, vae, chunk.to(accelerator.device, dtype=vae_dtype, non_blocking=True)
+                            )
                             list_latents.append(chunk)
                     latents = torch.cat(list_latents, dim=0)
 
@@ -514,18 +571,37 @@ class AnimaNetworkTrainer(train_network.NetworkTrainer):
     def prepare_unet_with_accelerator(
         self, args: argparse.Namespace, accelerator: Accelerator, unet: torch.nn.Module
     ) -> torch.nn.Module:
-        # The base NetworkTrainer only calls enable_gradient_checkpointing(cpu_offload=True/False),
-        # so we re-apply with unsloth_offload if needed (after base has already enabled it).
-        if self._use_unsloth_offload_checkpointing and args.gradient_checkpointing:
-            unet.enable_gradient_checkpointing(unsloth_offload=True)
+        # 基类 NetworkTrainer 仅调用全层 enable_gradient_checkpointing(cpu_offload=...)，
+        # 此处补齐 Unsloth 异步卸载或按比例选择性梯度检查点（--gradient_checkpointing_ratio）配置。
+        gc_ratio = float(getattr(args, "gradient_checkpointing_ratio", 1.0))
+        if args.gradient_checkpointing and (self._use_unsloth_offload_checkpointing or gc_ratio < 1.0):
+            unet.enable_gradient_checkpointing(
+                cpu_offload=bool(getattr(args, "cpu_offload_checkpointing", False)),
+                unsloth_offload=self._use_unsloth_offload_checkpointing,
+                ratio=gc_ratio,
+            )
 
         if not self.is_swapping_blocks:
-            return super().prepare_unet_with_accelerator(args, accelerator, unet)
+            dit = super().prepare_unet_with_accelerator(args, accelerator, unet)
+        else:
+            dit = unet
+            dit = accelerator.prepare(dit, device_placement=[not self.is_swapping_blocks])
+            accelerator.unwrap_model(dit).move_to_device_except_swap_blocks(accelerator.device)
+            accelerator.unwrap_model(dit).prepare_block_swap_before_forward()
 
-        dit = unet
-        dit = accelerator.prepare(dit, device_placement=[not self.is_swapping_blocks])
-        accelerator.unwrap_model(dit).move_to_device_except_swap_blocks(accelerator.device)
-        accelerator.unwrap_model(dit).prepare_block_swap_before_forward()
+        # 按 Block 粒度启用 torch.compile（含异常回退，缺少 triton 时不影响训练继续）
+        if (
+            getattr(args, "_anima_block_compiled", False)
+            and not self.is_swapping_blocks
+            and not self._use_unsloth_offload_checkpointing
+        ):
+            backend = getattr(args, "dynamo_backend", None) or "inductor"
+            if backend.upper() == "NO":
+                backend = "inductor"
+            try:
+                accelerator.unwrap_model(dit).compile_blocks(backend=backend, dynamic=True)
+            except Exception as e:
+                logger.warning(f"Per-Block torch.compile 启用失败，已自动回退 Eager 模式: {e}")
 
         return dit
 

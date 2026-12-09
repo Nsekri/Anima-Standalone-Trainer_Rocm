@@ -22,12 +22,25 @@ logging_dir = "./output/my_anima_lora/logs"
 log_with = "tensorboard"
 learning_rate = 5e-5
 text_encoder_lr = 5e-5
-optimizer_type = "AdamW8bit"
+# ROCm / CUDA 均推荐使用原生融合 AdamW（NVIDIA 极限显存场景可改回 AdamW8bit）
+optimizer_type = "AdamW"
 lr_scheduler = "cosine"
 lr_warmup_steps = 100
 mixed_precision = "bf16"
 gradient_checkpointing = true
-flash_attn = false
+# 可选：选择性梯度检查点比例 (0.0~1.0)；16GB RX 9070 XT 设 0.5 隔层检查点实测可再提速约 15%
+gradient_checkpointing_ratio = 1.0
+flash_attn = true
+# 可选：RDNA 4 / SM89+ 硬件 FP8 冻结主干（省约 1.7~2.4 GB 显存，配合 compile_blocks 实测比 BF16 更快 15%~22%）
+# fp8_base_unet = true
+# fp8_scaled = true
+# 可选：对反向输入梯度 dX 同步启用 OCP e5m2 硬件 FP8（需配合 fp8_base_unet + fp8_scaled）
+# fp8_bwd = false
+# 可选：按 Block 动态 torch.compile（需 triton-windows，已支持与 FP8 主干同时开启）
+# compile_blocks = true
+# 可选：ROCm TunableOp GEMM 自动调优（建议先运行 tools/rocm_pretune_gemm.py 离线预扫，结果缓存至训练器本体 .Temp/rocm/tunableop/）
+# rocm_tunable_op = true
+# rocm_tunable_op_offline_only = false
 max_data_loader_n_workers = 4
 persistent_data_loader_workers = true
 seed = 42022

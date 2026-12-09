@@ -160,19 +160,82 @@ app.get('/api/gpu/activity', (req, res) => {
     res.json(activity);
 });
 
-// Get GPU Information using nvidia-smi with Python fallback
+// GPU 探测链路：1. nvidia-smi -> 2. Windows AMD ADL2 轻量脚本（零显存开销）-> 3. PyTorch 回退
 async function getDetectedGPUs() {
+    const resolvePythonExe = () => {
+        const globalConfig = getGlobalConfig();
+        const venvPath = toNativePath(globalConfig.venv_path || path.join(ROOT_DIR, 'venv'));
+        const venv = getVenvPaths(venvPath);
+        if (fs.existsSync(venv.python)) return venv.python;
+        return process.platform === 'win32' ? 'python' : 'python3';
+    };
+
+    const detectViaAmdAdl2 = () => new Promise((resolve) => {
+        const script = path.join(__dirname, 'lib', 'amd_gpu_stats.py');
+        if (process.platform !== 'win32' || !fs.existsSync(script)) return resolve(null);
+        const pyProc = spawn(resolvePythonExe(), [script, '--once'], { windowsHide: true });
+        let out = '';
+        pyProc.stdout.on('data', (d) => out += d);
+        pyProc.on('close', (code) => {
+            if (code !== 0 || !out.trim()) return resolve(null);
+            try {
+                const items = JSON.parse(out.trim());
+                if (!Array.isArray(items) || items.length === 0) return resolve(null);
+                resolve(items.map(g => ({
+                    index: g.index,
+                    name: g.name,
+                    memory: `${g.memTotal} MiB`
+                })));
+            } catch (_) {
+                resolve(null);
+            }
+        });
+        pyProc.on('error', () => resolve(null));
+    });
+
+    const detectViaTorch = () => new Promise((resolve) => {
+        const pythonPath = resolvePythonExe();
+        const pyScript = "import torch, json; print(json.dumps([{'index': i, 'name': torch.cuda.get_device_name(i), 'memory': f'{torch.cuda.get_device_properties(i).total_memory // 1024**2} MiB'} for i in range(torch.cuda.device_count())]))";
+        const pyProc = spawn(pythonPath, ['-c', pyScript], { windowsHide: true });
+        let pyOut = '';
+        let pyErr = '';
+        pyProc.stdout.on('data', (data) => pyOut += data);
+        pyProc.stderr.on('data', (data) => pyErr += data);
+        pyProc.on('close', (pyCode) => {
+            if (pyCode !== 0) {
+                console.error("Python GPU detection failed:", pyErr);
+                return resolve([]);
+            }
+            try {
+                resolve(JSON.parse(pyOut.trim()));
+            } catch (e) {
+                console.error("Failed to parse Python GPU output:", e);
+                resolve([]);
+            }
+        });
+        pyProc.on('error', () => resolve([]));
+    });
+
     return new Promise((resolve) => {
-        // 1. Try nvidia-smi
-        const smi = spawn('nvidia-smi', ['--query-gpu=index,name,memory.total', '--format=csv,noheader']);
+        // 1. 优先尝试 nvidia-smi
+        const smi = spawn('nvidia-smi', ['--query-gpu=index,name,memory.total', '--format=csv,noheader'], { windowsHide: true });
         let stdout = '';
-        let stderr = '';
+        let settled = false;
+
+        const fallback = async () => {
+            if (settled) return;
+            settled = true;
+            // 2. Windows AMD 优先通过 ADL2 快速识别，避免拉起 PyTorch
+            const amdGpus = await detectViaAmdAdl2();
+            if (amdGpus && amdGpus.length > 0) return resolve(amdGpus);
+            // 3. 最终回退至 PyTorch 识别（兼容 ROCm/CUDA/Linux）
+            resolve(await detectViaTorch());
+        };
 
         smi.stdout.on('data', (data) => stdout += data);
-        smi.stderr.on('data', (data) => stderr += data);
-
         smi.on('close', (code) => {
-            if (code === 0 && stdout) {
+            if (code === 0 && stdout.trim()) {
+                settled = true;
                 const gpus = stdout.trim().split('\n').map(line => {
                     const parts = line.split(',').map(s => s.trim());
                     if (parts.length < 3) return null;
@@ -184,48 +247,10 @@ async function getDetectedGPUs() {
                 }).filter(g => g !== null);
                 return resolve(gpus);
             }
-
-            // 2. Fallback to Python (torch)
-            console.warn("nvidia-smi failed, trying python fallback...");
-            const globalConfig = getGlobalConfig();
-            const venvPath = toNativePath(globalConfig.venv_path || path.join(ROOT_DIR, 'venv'));
-            let pythonPath = 'python'; // Default
-            if (process.platform === 'win32') {
-                pythonPath = path.join(venvPath, 'Scripts', 'python.exe');
-            } else {
-                pythonPath = path.join(venvPath, 'bin', 'python');
-            }
-
-            if (!fs.existsSync(pythonPath)) {
-                pythonPath = 'python';
-            }
-
-            const pyScript = "import torch; import json; print(json.dumps([{'index': i, 'name': torch.cuda.get_device_name(i), 'memory': f'{torch.cuda.get_device_properties(i).total_memory // 1024**2} MiB'} for i in range(torch.cuda.device_count())]))";
-
-            const pyProc = spawn(pythonPath, ['-c', pyScript]);
-            let pyOut = '';
-            let pyErr = '';
-
-            pyProc.stdout.on('data', (data) => pyOut += data);
-            pyProc.stderr.on('data', (data) => pyErr += data);
-
-            pyProc.on('close', (pyCode) => {
-                if (pyCode !== 0) {
-                    console.error("Python GPU detection failed:", pyErr);
-                    return resolve([]);
-                }
-                try {
-                    const gpus = JSON.parse(pyOut.trim());
-                    resolve(gpus);
-                } catch (e) {
-                    console.error("Failed to parse Python GPU output:", e);
-                    resolve([]);
-                }
-            });
+            fallback();
         });
-
-        smi.on('error', (err) => {
-            // Silently fail to fallback
+        smi.on('error', () => {
+            fallback();
         });
     });
 }
@@ -936,22 +961,39 @@ function convertPathsInObject(obj) {
 
 function getVenvPaths(venvPath) {
     if (isWindows) {
+        const scriptsPy = path.join(venvPath, 'Scripts', 'python.exe');
+        const portablePy = path.join(venvPath, 'python.exe');
+        // 同时兼容标准 venv 与便携 Python 目录（例如 python_embeded）
+        const isPortable = !fs.existsSync(scriptsPy) && fs.existsSync(portablePy);
         return {
-            activate: path.join(venvPath, 'Scripts', 'Activate.ps1'),
+            activate: isPortable ? null : path.join(venvPath, 'Scripts', 'Activate.ps1'),
             accelerate: path.join(venvPath, 'Scripts', 'accelerate.exe'),
-            python: path.join(venvPath, 'Scripts', 'python.exe'),
+            python: isPortable ? portablePy : scriptsPy,
+            dir: venvPath,
         };
     } else {
+        const binPy = path.join(venvPath, 'bin', 'python');
+        const portablePy = path.join(venvPath, 'python');
+        const isPortable = !fs.existsSync(binPy) && fs.existsSync(portablePy);
         return {
-            activate: path.join(venvPath, 'bin', 'activate'),
+            activate: isPortable ? null : path.join(venvPath, 'bin', 'activate'),
             accelerate: path.join(venvPath, 'bin', 'accelerate'),
-            python: path.join(venvPath, 'bin', 'python'),
+            python: isPortable ? portablePy : binPy,
+            dir: venvPath,
         };
     }
 }
 
 function buildEnvVar(name, value) {
     return isWindows ? `$env:${name}='${value}';` : `export ${name}='${value}';`;
+}
+
+// 同时设置 CUDA_VISIBLE_DEVICES 与 HIP_VISIBLE_DEVICES，确保 ROCm 与 CUDA 均能精确隔离显卡
+function buildGpuVisibilityEnv(gpuIdsStr) {
+    return [
+        buildEnvVar('CUDA_VISIBLE_DEVICES', gpuIdsStr),
+        buildEnvVar('HIP_VISIBLE_DEVICES', gpuIdsStr),
+    ].join('\n');
 }
 
 // Returns { gpuEnv, accelerateFlags, tpTrainCmd } or { error }
@@ -972,7 +1014,7 @@ function buildLaunchConfig(gpuIds, mergedConfig, mergedConfigPath, jobArch) {
         if (validIds.some(id => isNaN(parseInt(id))))
             return { error: 'GPU IDs must be valid numbers.' };
 
-        gpuEnv = buildEnvVar('CUDA_VISIBLE_DEVICES', validIds.join(','));
+        gpuEnv = buildGpuVisibilityEnv(validIds.join(','));
 
         if (validIds.length > 1) {
             if (mode === 'tp_sp') {
@@ -1061,17 +1103,37 @@ function buildLaunchConfig(gpuIds, mergedConfig, mergedConfigPath, jobArch) {
         }
     }
 
-    if (ta.torch_compile && mode !== 'tp_sp' && mode !== 'fsdp2')
-        accelerateFlags += ' --dynamo_backend inductor';
+    // Anima 架构开启 torch_compile 时改由 trainer 内部走 Per-Block 动态编译，避免 Accelerate 整图编译与分桶冲突
+    if (ta.torch_compile && mode !== 'tp_sp' && mode !== 'fsdp2') {
+        if (jobArch && jobArch.id === 'anima') {
+            ta.compile_blocks = true;
+        } else {
+            accelerateFlags += ' --dynamo_backend inductor';
+        }
+    }
 
     return { gpuEnv, accelerateFlags, tpTrainCmd };
 }
 
-function buildShellScript(activatePath, envVars, command) {
+function buildShellScript(venvOrActivatePath, envVars, command) {
+    const activatePath = typeof venvOrActivatePath === 'string'
+        ? venvOrActivatePath
+        : venvOrActivatePath?.activate;
+    const venvDir = typeof venvOrActivatePath === 'object' ? venvOrActivatePath?.dir : null;
+
     if (isWindows) {
-        return `& "${activatePath}";\n${envVars}\n${command}`;
+        if (activatePath && fs.existsSync(activatePath)) {
+            return `& "${activatePath}";\n${envVars}\n${command}`;
+        }
+        // 便携 Python 目录无 Activate.ps1 时，将其目录前置到 PATH 后执行
+        const pathPrefix = venvDir ? `$env:PATH="${venvDir};${path.join(venvDir, 'Scripts')};$env:PATH";\n` : '';
+        return `${pathPrefix}${envVars}\n${command}`;
     } else {
-        return `source "${activatePath}"\n${envVars}\n${command}`;
+        if (activatePath && fs.existsSync(activatePath)) {
+            return `source "${activatePath}"\n${envVars}\n${command}`;
+        }
+        const pathPrefix = venvDir ? `export PATH="${venvDir}:${path.join(venvDir, 'bin')}:$PATH"\n` : '';
+        return `${pathPrefix}${envVars}\n${command}`;
     }
 }
 
@@ -1235,7 +1297,7 @@ app.post('/api/jobs/:name/generate', async (req, res) => {
 
         if (genGpuIdsNormalized) {
             if (/^[\d\s,]+$/.test(genGpuIdsNormalized)) {
-                gpuEnv = buildEnvVar('CUDA_VISIBLE_DEVICES', genGpuIdsNormalized);
+                gpuEnv = buildGpuVisibilityEnv(genGpuIdsNormalized);
                 console.log(`[Gen] Using GPU isolation: ${gpuEnv}`);
             }
         }
@@ -1321,7 +1383,7 @@ app.post('/api/jobs/:name/generate', async (req, res) => {
                     gpuEnv
                 ].filter(Boolean).join('\n');
                 const launchCmd = `python -m accelerate.commands.launch --num_cpu_threads_per_process 1 ${genAccelerateFlags} "${genScript}" ${args.join(' ')}`;
-                const script = buildShellScript(venv.activate, envVars, launchCmd);
+                const script = buildShellScript(venv, envVars, launchCmd);
 
                 console.log("Starting persistent generation server...");
                 const proc = spawnShell(script, ROOT_DIR);
@@ -1407,7 +1469,7 @@ app.post('/api/jobs/:name/generate', async (req, res) => {
                 gpuEnv
             ].filter(Boolean).join('\n');
             const oneShotCmd = `python -m accelerate.commands.launch --num_cpu_threads_per_process 1 ${genAccelerateFlags} "${genScript}" ${args.join(' ')}`;
-            const oneShotScript = buildShellScript(venv.activate, oneShotEnvVars, oneShotCmd);
+            const oneShotScript = buildShellScript(venv, oneShotEnvVars, oneShotCmd);
 
             const oneShotProc = spawnShell(oneShotScript, ROOT_DIR);
 
@@ -1537,6 +1599,17 @@ app.post('/api/jobs/:name/train/start', async (req, res) => {
             Object.assign(mergedConfig, converted);
         }
 
+        // Anima 架构开启 torch_compile 时写入 compile_blocks，走按 Block 动态编译而非 Accelerate 整图编译
+        const preJobArch = getArchForJob(mergedConfig);
+        if (
+            mergedConfig.training_arguments?.torch_compile &&
+            preJobArch?.id === 'anima' &&
+            launchMode !== 'tp_sp' &&
+            launchMode !== 'fsdp2'
+        ) {
+            mergedConfig.training_arguments.compile_blocks = true;
+        }
+
         const mergedConfigPath = path.join(jobPath, '_merged_config.toml');
         fs.writeFileSync(mergedConfigPath, TOML.stringify(mergedConfig), 'utf8');
 
@@ -1590,12 +1663,29 @@ app.post('/api/jobs/:name/train/start', async (req, res) => {
             trainCmd = `python -m accelerate.commands.launch --num_cpu_threads_per_process 1 ${accelerateFlags} "${targetScript}" --config_file="${mergedConfigPath}"`;
         }
 
-        // Spawn training process
+        // Spawn training process（预注入 ROCm 官方运行时环境变量以在 HIP 初始化阶段即生效，所有缓存均留在训练器本体 .Temp/rocm/ 下）
+        const rocmTempRoot = path.join(ROOT_DIR, '.Temp', 'rocm');
+        const inductorCacheDir = path.join(rocmTempRoot, 'inductor_cache');
+        const tritonCacheDir = path.join(rocmTempRoot, 'triton_cache');
+        try {
+            fs.mkdirSync(inductorCacheDir, { recursive: true });
+            fs.mkdirSync(tritonCacheDir, { recursive: true });
+        } catch (_) {}
+
         const isMultiGpu = currentGpuIds && currentGpuIds.split(',').map(s => s.trim()).filter(s => s.length > 0).length > 1;
         const trainEnvVars = [
             buildEnvVar('PYTHONIOENCODING', 'utf-8'),
             buildEnvVar('TOKENIZERS_PARALLELISM', 'false'),
             buildEnvVar('MALLOC_ARENA_MAX', '2'),
+            buildEnvVar('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True'),
+            buildEnvVar('PYTORCH_HIP_ALLOC_CONF', 'expandable_segments:True'),
+            buildEnvVar('HIP_FORCE_DEV_KERNARG', '1'),
+            buildEnvVar('TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL', '1'),
+            buildEnvVar('TRITON_DEFAULT_FP_FUSION', '1'),
+            buildEnvVar('SAFETENSORS_FAST_GPU', '1'),
+            buildEnvVar('TORCHINDUCTOR_FX_GRAPH_CACHE', '1'),
+            buildEnvVar('TORCHINDUCTOR_CACHE_DIR', inductorCacheDir),
+            buildEnvVar('TRITON_CACHE_DIR', tritonCacheDir),
             gpuEnv,
             mergedConfig.training_arguments?.step_profile ? buildEnvVar('STEP_PROFILE', '1') : '',
             mergedConfig.training_arguments?.profile_microbatch ? buildEnvVar('PROFILE_MICROBATCH', '1') : '',
@@ -1603,7 +1693,7 @@ app.post('/api/jobs/:name/train/start', async (req, res) => {
             (isWindows && isMultiGpu) ? buildEnvVar('MASTER_ADDR', '127.0.0.1') : '',
             (isWindows && isMultiGpu) ? buildEnvVar('MASTER_PORT', '29500') : ''
         ].filter(Boolean).join('\n');
-        const trainScript = buildShellScript(venv.activate, trainEnvVars, trainCmd);
+        const trainScript = buildShellScript(venv, trainEnvVars, trainCmd);
 
         const scriptPath = path.join(jobPath, isWindows ? 'launch_command.ps1' : 'launch_command.sh');
         fs.writeFileSync(scriptPath, trainScript, 'utf8');
@@ -1706,7 +1796,7 @@ app.post('/api/jobs/:name/tensorboard', (req, res) => {
         const port = nextTbPort++;
 
         const tbCmd = `python -m tensorboard.main --logdir="${logsDir}" --port=${port} --host=0.0.0.0`;
-        const tbScript = buildShellScript(venv.activate, '', tbCmd);
+        const tbScript = buildShellScript(venv, '', tbCmd);
         const proc = spawnShell(tbScript, ROOT_DIR);
 
         proc.stderr.on('data', (data) => {
@@ -2029,10 +2119,12 @@ async function findAvailablePort(startPort, maxAttempts = 10) {
 
     server.listen(port, () => {
         console.log(`Anima Training UI running at http://localhost:${port}`);
-        try {
-            openNative(`http://localhost:${port}`, true);
-        } catch (e) {
-            console.warn('Could not open browser automatically.');
+        if (!process.env.NO_OPEN_BROWSER) {
+            try {
+                openNative(`http://localhost:${port}`, true);
+            } catch (e) {
+                console.warn('Could not open browser automatically.');
+            }
         }
     });
 })();

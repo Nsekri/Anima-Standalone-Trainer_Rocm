@@ -106,8 +106,8 @@
                             <div class="form-group">
                                 <label>Optimizer</label>
                                 <select id="cfg-optimizer">
-                                    <option value="AdamW8bit">AdamW8bit</option>
-                                    <option value="AdamW">AdamW</option>
+                                    <option value="AdamW">AdamW (Fused - ROCm/CUDA Recommended)</option>
+                                    <option value="AdamW8bit">AdamW8bit (bitsandbytes / CUDA)</option>
                                     <option value="PagedAdamW">PagedAdamW</option>
                                     <option value="PagedAdamW8bit">PagedAdamW8bit</option>
                                     <option value="PagedAdamW32bit">PagedAdamW32bit</option>
@@ -335,18 +335,44 @@
                             <small>Keeps workers alive between epochs (less startup lag).</small>
                         </div>
 
-                        <div class="form-group">
-                            <label><input type="checkbox" id="cfg-gradient-checkpointing" checked> Gradient
-                                Checkpointing</label>
-                            <small>Trades compute for VRAM savings. Recommended on.</small>
+                        <div class="form-row">
+                            <div class="form-group" style="flex: 1;">
+                                <label><input type="checkbox" id="cfg-gradient-checkpointing" checked> Gradient
+                                    Checkpointing</label>
+                                <small>Trades compute for VRAM savings. Recommended on.</small>
+                            </div>
+                            <div class="form-group" style="flex: 1;">
+                                <label>Gradient Checkpointing Ratio</label>
+                                <select id="cfg-gc-ratio">
+                                    <option value="1.0" selected>100% 全层（最省显存，默认）</option>
+                                    <option value="0.75">75% 均衡</option>
+                                    <option value="0.5">50% 隔层（16GB 卡推荐，提速约 +15%）</option>
+                                    <option value="0.25">25% 极速（推荐配合 FP8 主干）</option>
+                                </select>
+                                <small>按层深均匀抽样重算，利用 RX 9070 XT 16GB 剩余显存换取训练提速。</small>
+                            </div>
                         </div>
                         <div class="form-group">
-                            <label><input type="checkbox" id="cfg-flash-attn"> Flash Attention</label>
-                            <small>Requires flash-attn package.</small>
+                            <label><input type="checkbox" id="cfg-flash-attn" checked> Flash Attention / ROCm Flash SDPA</label>
+                            <small>AMD ROCm 自动使用 PyTorch 原生 Flash SDPA (AOTriton)；NVIDIA 使用 flash-attn。</small>
                         </div>
                         <div id="group-torch-compile" class="form-group">
-                            <label><input type="checkbox" id="cfg-torch-compile"> Torch Compile</label>
-                            <small>Uses dynamo inductor backend. Slower first step, faster training after.</small>
+                            <label><input type="checkbox" id="cfg-torch-compile"> Torch Compile (Per-Block)</label>
+                            <small>Anima 自动走按 Block 动态编译 (Inductor + 持久化图缓存)，支持与 FP8 主干同时开启。</small>
+                        </div>
+                        <div class="form-row">
+                            <div class="form-group" style="flex: 1;">
+                                <label><input type="checkbox" id="cfg-fp8-base-unet"> FP8 Base DiT (RDNA 4 Scaled FP8)</label>
+                                <small>冻结主干大线性层转为 OCP E4M3FN + use_fast_accum，省约 1.7–2.4 GB 显存；配合 Compile 较 BF16 更快 15%+。</small>
+                            </div>
+                            <div class="form-group" style="flex: 1;">
+                                <label><input type="checkbox" id="cfg-fp8-bwd"> FP8 Backward dX (OCP E5M2)</label>
+                                <small>可选（需勾选 FP8 Base DiT）：反向梯度 dX 同步走硬件 _scaled_mm，配合 Compile 最高提速约 22%。</small>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label><input type="checkbox" id="cfg-rocm-tunable-op"> ROCm TunableOp (GEMM Auto-Tuning)</label>
+                            <small>可选：支持单核时长上限与通配符回退，GEMM 实测提速约 +15%（可先跑 tools/rocm_pretune_gemm.py 离线预扫）。</small>
                         </div>
                         <div class="form-row">
                             <div class="form-group" style="flex: 1;">

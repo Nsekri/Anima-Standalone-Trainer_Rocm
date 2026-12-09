@@ -5,6 +5,12 @@ import sys
 import torch
 import threading
 from accelerate import Accelerator
+from library.device_utils import init_ipex, init_rocm
+from library.rocm_utils import configure_rocm_runtime
+
+init_ipex()
+init_rocm()
+
 from library import anima_utils, strategy_anima, anima_train_utils, train_util
 from library.utils import setup_logging
 
@@ -353,6 +359,7 @@ def main():
     parser.add_argument("--server_port", type=int, default=None, help="Run in server mode on this port")
 
     args = parser.parse_args()
+    configure_rocm_runtime(args)
     
     # Force sample_at_first to True for this script
     args.sample_at_first = True

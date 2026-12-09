@@ -1,0 +1,42 @@
+# Anima-Standalone-Trainer Windows ROCm 10.2 依赖清单
+# 注意：PyTorch 与 TorchVision（ROCm 10.2 / gfx1201）由 setup_env_rocm.bat 优先从 AMD 官方稳定源安装，
+# 切勿在此处写入 cu128 索引或无后缀 torch，以免被 PyPI CPU/CUDA 版本覆盖。
+
+# Windows ROCm Inductor / torch.compile 编译后端
+triton-windows>=3.7.0
+
+# 训练框架与核心模型依赖
+accelerate==1.6.0
+transformers==4.54.1
+diffusers==0.32.1
+ftfy==6.3.1
+Pillow
+pillow-jxl-plugin
+opencv-python>=4.10.0.84
+einops>=0.7.0
+
+# 优化器（Windows ROCm 下不安装 CUDA 专属 bitsandbytes，默认使用融合 AdamW）
+lion-pytorch==0.2.3
+schedulefree==1.4
+pytorch-optimizer==3.9.0
+prodigy-plus-schedule-free==1.9.2
+prodigyopt==1.1.2
+muon-optimizer==0.1.0
+
+# 监控、序列化与配置解析
+tensorboard
+safetensors>=0.4.5
+toml==0.10.2
+voluptuous==0.15.2
+huggingface-hub==0.34.3
+imagesize==1.4.1
+numpy
+rich==14.1.0
+sentencepiece>=0.2.1
+flask
+wandb
+
+# 本地包（AMD 环境下跳过 NVIDIA 专属 cuda_direct_pkg）
+./wd_parallel_pkg
+-e .
+setuptools>=75.0.0

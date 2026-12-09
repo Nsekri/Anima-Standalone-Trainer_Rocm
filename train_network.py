@@ -938,6 +938,9 @@ class NetworkTrainer:
         # DataLoaderのプロセス数：0 は persistent_workers が使えないので注意
         n_workers = min(args.max_data_loader_n_workers, os.cpu_count())  # cpu_count or max_data_loader_n_workers
 
+        # 在 CUDA/ROCm 下启用 pin_memory 加速缓存隐变量与文本嵌入从主机内存拷贝到显存
+        use_pin_memory = torch.cuda.is_available()
+
         train_dataloader = torch.utils.data.DataLoader(
             train_dataset_group,
             batch_size=1,
@@ -945,6 +948,7 @@ class NetworkTrainer:
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=args.persistent_data_loader_workers,
+            pin_memory=use_pin_memory,
         )
 
         val_dataloader = torch.utils.data.DataLoader(
@@ -954,6 +958,7 @@ class NetworkTrainer:
             collate_fn=collator,
             num_workers=n_workers,
             persistent_workers=args.persistent_data_loader_workers,
+            pin_memory=use_pin_memory,
         )
 
         # Build raw phase DataLoaders; they are prepared after
@@ -973,6 +978,7 @@ class NetworkTrainer:
                     collate_fn=_phase_collator,
                     num_workers=n_workers,
                     persistent_workers=args.persistent_data_loader_workers,
+                    pin_memory=use_pin_memory,
                 )
             )
 
@@ -1020,13 +1026,12 @@ class NetworkTrainer:
                 accelerator.print("enable fp8 training for Text Encoder.")
             te_weight_dtype = weight_dtype if args.fp8_base_unet else torch.float8_e4m3fn
 
-            # unet.to(accelerator.device)  # this makes faster `to(dtype)` below, but consumes 23 GB VRAM
-            # unet.to(dtype=unet_weight_dtype)  # without moving to gpu, this takes a lot of time and main memory
-
-            # logger.info(f"set U-Net weight dtype to {unet_weight_dtype}, device to {accelerator.device}")
-            # unet.to(accelerator.device, dtype=unet_weight_dtype)  # this seems to be safer than above
-            logger.info(f"set U-Net weight dtype to {unet_weight_dtype}")
-            unet.to(dtype=unet_weight_dtype)  # do not move to device because unet is not prepared by accelerator
+            # 若子类（如 AnimaNetworkTrainer）已通过缩放 FP8 完成按层量化，则跳过破坏性的全局暴力转 FP8
+            if getattr(unet, "_anima_fp8_applied", False):
+                logger.info("检测到模型已应用按层缩放 FP8 加速路径，跳过全局 unet.to(float8_e4m3fn)。")
+            else:
+                logger.info(f"set U-Net weight dtype to {unet_weight_dtype}")
+                unet.to(dtype=unet_weight_dtype)  # do not move to device because unet is not prepared by accelerator
 
         unet.requires_grad_(False)
         if self.cast_unet(args):

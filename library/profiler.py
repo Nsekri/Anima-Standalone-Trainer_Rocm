@@ -25,9 +25,11 @@ class StepProfiler:
         self._t2 = None  # end of bwd
         self._t3 = None  # end of comm
 
-        self._peak_vram = 0  # peak real VRAM 
+        self._peak_vram = 0  # 峰值真实显存占用（字节）
         self._nvml_handle = None
-        if enabled and _NVML_AVAILABLE:
+        self._is_rocm = bool(torch.cuda.is_available() and getattr(torch.version, "hip", None) is not None)
+        # 在 AMD ROCm 环境下跳过 pynvml，直接使用 PyTorch HIP 显存查询接口
+        if enabled and _NVML_AVAILABLE and not self._is_rocm:
             try:
                 pynvml.nvmlInit()
                 local_index = accelerator.device.index or 0
@@ -40,6 +42,7 @@ class StepProfiler:
                 self._nvml_handle = pynvml.nvmlDeviceGetHandleByIndex(nvml_index)
             except Exception:
                 self._nvml_handle = None
+        self._use_torch_vram_fallback = bool(enabled and self._nvml_handle is None and torch.cuda.is_available())
 
         # Microbatch tracking
         self._mb_index = 0
@@ -86,13 +89,25 @@ class StepProfiler:
                 pass
 
     def _nvml_poll(self):
-        if self._nvml_handle is None:
-            return
-        try:
-            used = pynvml.nvmlDeviceGetMemoryInfo(self._nvml_handle).used
-            self._peak_vram = max(self._peak_vram, used)
-        except Exception:
-            pass
+        if self._nvml_handle is not None:
+            try:
+                used = pynvml.nvmlDeviceGetMemoryInfo(self._nvml_handle).used
+                self._peak_vram = max(self._peak_vram, used)
+                return
+            except Exception:
+                pass
+        # AMD ROCm 或缺少 NVML 时，使用 torch.cuda.mem_get_info 获取真实设备显存占用
+        if self._use_torch_vram_fallback:
+            try:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(self.accelerator.device)
+                used = max(0, total_bytes - free_bytes)
+                reserved = torch.cuda.max_memory_reserved(self.accelerator.device)
+                self._peak_vram = max(self._peak_vram, used, reserved)
+            except Exception:
+                try:
+                    self._peak_vram = max(self._peak_vram, torch.cuda.max_memory_reserved(self.accelerator.device))
+                except Exception:
+                    pass
 
     def request_snapshot(self, step: int):
         """Schedule a full memory snapshot for the given global step.

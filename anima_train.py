@@ -15,9 +15,11 @@ from tqdm import tqdm
 
 import torch
 from library import utils
-from library.device_utils import init_ipex, clean_memory_on_device
+from library.device_utils import init_ipex, init_rocm, clean_memory_on_device
+from library.rocm_utils import configure_rocm_runtime
 
 init_ipex()
+init_rocm()
 
 from accelerate.utils import set_seed
 from library import (
@@ -185,6 +187,7 @@ class AnimaTrainer:
     def train(self, args):
         self.on_train_begin(args)
         train_util.verify_training_args(args)
+        configure_rocm_runtime(args)
         train_util.prepare_dataset_args(args, True)
         deepspeed_utils.prepare_deepspeed_args(args)
         setup_logging(args, reset=True)
@@ -492,6 +495,7 @@ class AnimaTrainer:
             dit.enable_gradient_checkpointing(
                 cpu_offload=args.cpu_offload_checkpointing,
                 unsloth_offload=getattr(args, 'unsloth_offload_checkpointing', False),
+                ratio=float(getattr(args, 'gradient_checkpointing_ratio', 1.0)),
             )
 
         if getattr(args, 'flash_attn', False):

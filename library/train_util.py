@@ -5128,6 +5128,31 @@ def get_optimizer(args, trainable_params) -> tuple[str, str, object]:
     optimizer = None
     optimizer_class = None
 
+    def _build_fused_adamw(params, learning_rate, raw_kwargs):
+        """构造 PyTorch 原生 AdamW，在 CUDA/ROCm 下优先开启 fused=True，不支持时自动降级。"""
+        # 过滤 bitsandbytes 专属参数，确保从 AdamW8bit 回退时不因多余参数报错
+        bnb_only_keys = {
+            "min_8bit_size",
+            "percentile_clipping",
+            "block_wise",
+            "is_paged",
+            "optim_bits",
+            "args",
+        }
+        clean_kwargs = {k: v for k, v in raw_kwargs.items() if k not in bnb_only_keys}
+        if torch.cuda.is_available() and "fused" not in clean_kwargs and "foreach" not in clean_kwargs:
+            try:
+                opt = torch.optim.AdamW(params, lr=learning_rate, fused=True, **clean_kwargs)
+                clean_kwargs["fused"] = True
+                return torch.optim.AdamW, opt, clean_kwargs
+            except RuntimeError as fused_err:
+                logger.warning(f"AdamW fused=True 初始化受限，回退标准 foreach 模式: {fused_err}")
+        opt = torch.optim.AdamW(params, lr=learning_rate, **clean_kwargs)
+        return torch.optim.AdamW, opt, clean_kwargs
+
+    def _is_rocm_env() -> bool:
+        return bool(torch.cuda.is_available() and getattr(torch.version, "hip", None) is not None)
+
     if optimizer_type == "Lion".lower():
         try:
             import lion_pytorch
@@ -5138,82 +5163,102 @@ def get_optimizer(args, trainable_params) -> tuple[str, str, object]:
         optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
 
     elif optimizer_type.endswith("8bit".lower()):
+        bnb = None
+        bnb_err = None
         try:
             import bitsandbytes as bnb
-        except ImportError:
-            raise ImportError("No bitsandbytes / bitsandbytesがインストールされていないようです")
+        except (ImportError, OSError, RuntimeError) as err:
+            bnb_err = err
 
-        if optimizer_type == "AdamW8bit".lower():
-            logger.info(f"use 8-bit AdamW optimizer | {optimizer_kwargs}")
-            optimizer_class = bnb.optim.AdamW8bit
-            optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
-
-        elif optimizer_type == "SGDNesterov8bit".lower():
-            logger.info(f"use 8-bit SGD with Nesterov optimizer | {optimizer_kwargs}")
-            if "momentum" not in optimizer_kwargs:
+        if bnb is None:
+            if _is_rocm_env():
                 logger.warning(
-                    f"8-bit SGD with Nesterov must be with momentum, set momentum to 0.9 / 8-bit SGD with Nesterovはmomentum指定が必須のため0.9に設定します"
+                    f"[ROCm] 检测到请求 {args.optimizer_type}，但 Windows/ROCm 环境未安装或无法加载 bitsandbytes ({bnb_err})；"
+                    "将自动回退至 PyTorch 原生融合优化器以保证训练正常进行。"
                 )
-                optimizer_kwargs["momentum"] = 0.9
+                if optimizer_type == "SGDNesterov8bit".lower():
+                    optimizer_kwargs.setdefault("momentum", 0.9)
+                    optimizer_class = torch.optim.SGD
+                    optimizer = optimizer_class(trainable_params, lr=lr, nesterov=True, **optimizer_kwargs)
+                elif optimizer_type in ("lion8bit", "pagedlion8bit"):
+                    try:
+                        import lion_pytorch
+                        optimizer_class = lion_pytorch.Lion
+                        optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
+                    except ImportError:
+                        optimizer_class, optimizer, optimizer_kwargs = _build_fused_adamw(
+                            trainable_params, lr, optimizer_kwargs
+                        )
+                else:
+                    optimizer_class, optimizer, optimizer_kwargs = _build_fused_adamw(
+                        trainable_params, lr, optimizer_kwargs
+                    )
+            else:
+                raise ImportError("No bitsandbytes / bitsandbytesがインストールされていないようです") from bnb_err
+        else:
+            if optimizer_type == "AdamW8bit".lower():
+                logger.info(f"use 8-bit AdamW optimizer | {optimizer_kwargs}")
+                optimizer_class = bnb.optim.AdamW8bit
+                optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
 
-            optimizer_class = bnb.optim.SGD8bit
-            optimizer = optimizer_class(trainable_params, lr=lr, nesterov=True, **optimizer_kwargs)
+            elif optimizer_type == "SGDNesterov8bit".lower():
+                logger.info(f"use 8-bit SGD with Nesterov optimizer | {optimizer_kwargs}")
+                if "momentum" not in optimizer_kwargs:
+                    logger.warning(
+                        f"8-bit SGD with Nesterov must be with momentum, set momentum to 0.9 / 8-bit SGD with Nesterovはmomentum指定が必須のため0.9に設定します"
+                    )
+                    optimizer_kwargs["momentum"] = 0.9
 
-        elif optimizer_type == "Lion8bit".lower():
-            logger.info(f"use 8-bit Lion optimizer | {optimizer_kwargs}")
-            try:
-                optimizer_class = bnb.optim.Lion8bit
-            except AttributeError:
-                raise AttributeError(
-                    "No Lion8bit. The version of bitsandbytes installed seems to be old. Please install 0.38.0 or later. / Lion8bitが定義されていません。インストールされているbitsandbytesのバージョンが古いようです。0.38.0以上をインストールしてください"
-                )
-        elif optimizer_type == "PagedAdamW8bit".lower():
-            logger.info(f"use 8-bit PagedAdamW optimizer | {optimizer_kwargs}")
-            try:
-                optimizer_class = bnb.optim.PagedAdamW8bit
-            except AttributeError:
-                raise AttributeError(
-                    "No PagedAdamW8bit. The version of bitsandbytes installed seems to be old. Please install 0.39.0 or later. / PagedAdamW8bitが定義されていません。インストールされているbitsandbytesのバージョンが古いようです。0.39.0以上をインストールしてください"
-                )
-        elif optimizer_type == "PagedLion8bit".lower():
-            logger.info(f"use 8-bit Paged Lion optimizer | {optimizer_kwargs}")
-            try:
-                optimizer_class = bnb.optim.PagedLion8bit
-            except AttributeError:
-                raise AttributeError(
-                    "No PagedLion8bit. The version of bitsandbytes installed seems to be old. Please install 0.39.0 or later. / PagedLion8bitが定義されていません。インストールされているbitsandbytesのバージョンが古いようです。0.39.0以上をインストールしてください"
-                )
+                optimizer_class = bnb.optim.SGD8bit
+                optimizer = optimizer_class(trainable_params, lr=lr, nesterov=True, **optimizer_kwargs)
 
-        if optimizer_class is not None:
+            elif optimizer_type == "Lion8bit".lower():
+                logger.info(f"use 8-bit Lion optimizer | {optimizer_kwargs}")
+                try:
+                    optimizer_class = bnb.optim.Lion8bit
+                except AttributeError:
+                    raise AttributeError(
+                        "No Lion8bit. The version of bitsandbytes installed seems to be old. Please install 0.38.0 or later. / Lion8bitが定義されていません。インストールされているbitsandbytesのバージョンが古いようです。0.38.0以上をインストールしてください"
+                    )
+            elif optimizer_type == "PagedAdamW8bit".lower():
+                logger.info(f"use 8-bit PagedAdamW optimizer | {optimizer_kwargs}")
+                try:
+                    optimizer_class = bnb.optim.PagedAdamW8bit
+                except AttributeError:
+                    raise AttributeError(
+                        "No PagedAdamW8bit. The version of bitsandbytes installed seems to be old. Please install 0.39.0 or later. / PagedAdamW8bitが定義されていません。インストールされているbitsandbytesのバージョンが古いようです。0.39.0以上をインストールしてください"
+                    )
+            elif optimizer_type == "PagedLion8bit".lower():
+                logger.info(f"use 8-bit Paged Lion optimizer | {optimizer_kwargs}")
+                try:
+                    optimizer_class = bnb.optim.PagedLion8bit
+                except AttributeError:
+                    raise AttributeError(
+                        "No PagedLion8bit. The version of bitsandbytes installed seems to be old. Please install 0.39.0 or later. / PagedLion8bitが定義されていません。インストールされているbitsandbytesのバージョンが古いようです。0.39.0以上をインストールしてください"
+                    )
+
+            if optimizer is None and optimizer_class is not None:
+                optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
+
+    elif optimizer_type in ("PagedAdamW".lower(), "PagedAdamW32bit".lower()):
+        logger.info(f"use {args.optimizer_type} optimizer | {optimizer_kwargs}")
+        try:
+            import bitsandbytes as bnb
+            attr_name = "PagedAdamW" if optimizer_type == "pagedadamw" else "PagedAdamW32bit"
+            optimizer_class = getattr(bnb.optim, attr_name)
             optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
-
-    elif optimizer_type == "PagedAdamW".lower():
-        logger.info(f"use PagedAdamW optimizer | {optimizer_kwargs}")
-        try:
-            import bitsandbytes as bnb
-        except ImportError:
-            raise ImportError("No bitsandbytes / bitsandbytesがインストールされていないようです")
-        try:
-            optimizer_class = bnb.optim.PagedAdamW
-        except AttributeError:
-            raise AttributeError(
-                "No PagedAdamW. The version of bitsandbytes installed seems to be old. Please install 0.39.0 or later. / PagedAdamWが定義されていません。インストールされているbitsandbytesのバージョンが古いようです。0.39.0以上をインストールしてください"
-            )
-        optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
-
-    elif optimizer_type == "PagedAdamW32bit".lower():
-        logger.info(f"use 32-bit PagedAdamW optimizer | {optimizer_kwargs}")
-        try:
-            import bitsandbytes as bnb
-        except ImportError:
-            raise ImportError("No bitsandbytes / bitsandbytesがインストールされていないようです")
-        try:
-            optimizer_class = bnb.optim.PagedAdamW32bit
-        except AttributeError:
-            raise AttributeError(
-                "No PagedAdamW32bit. The version of bitsandbytes installed seems to be old. Please install 0.39.0 or later. / PagedAdamW32bitが定義されていません。インストールされているbitsandbytesのバージョンが古いようです。0.39.0以上をインストールしてください"
-            )
-        optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
+        except (ImportError, OSError, RuntimeError, AttributeError) as err:
+            if _is_rocm_env():
+                logger.warning(
+                    f"[ROCm] {args.optimizer_type} 在当前 ROCm 环境不可用 ({err})，已自动回退至 PyTorch 原生融合 AdamW。"
+                )
+                optimizer_class, optimizer, optimizer_kwargs = _build_fused_adamw(
+                    trainable_params, lr, optimizer_kwargs
+                )
+            elif isinstance(err, ImportError):
+                raise ImportError("No bitsandbytes / bitsandbytesがインストールされていないようです") from err
+            else:
+                raise
 
     elif optimizer_type == "SGDNesterov".lower():
         logger.info(f"use SGD with Nesterov optimizer | {optimizer_kwargs}")
@@ -5342,10 +5387,11 @@ def get_optimizer(args, trainable_params) -> tuple[str, str, object]:
         optimizer_class = transformers.optimization.Adafactor
         optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
 
-    elif optimizer_type == "AdamW".lower():
+    elif optimizer_type in ("AdamW".lower(), "AdamWFused".lower()):
+        if optimizer_type == "adamwfused":
+            optimizer_kwargs.setdefault("fused", True)
+        optimizer_class, optimizer, optimizer_kwargs = _build_fused_adamw(trainable_params, lr, optimizer_kwargs)
         logger.info(f"use AdamW optimizer | {optimizer_kwargs}")
-        optimizer_class = torch.optim.AdamW
-        optimizer = optimizer_class(trainable_params, lr=lr, **optimizer_kwargs)
 
     elif optimizer_type.endswith("schedulefree".lower()):
         try:
@@ -5735,9 +5781,9 @@ def prepare_accelerator(args: argparse.Namespace):
             if args.wandb_api_key is not None:
                 wandb.login(key=args.wandb_api_key)
 
-    # torch.compile のオプション。 NO の場合は torch.compile は使わない
+    # torch.compile 选项：若 Anima 已接管为 Per-Block 编译则避免 Accelerator 二次整图编译
     dynamo_backend = "NO"
-    if args.torch_compile:
+    if args.torch_compile and not getattr(args, "_anima_block_compiled", False):
         dynamo_backend = args.dynamo_backend
 
     _use_cuda_direct = getattr(args, "use_cuda_direct", False) and os.name == "nt" and torch.cuda.device_count() > 1
