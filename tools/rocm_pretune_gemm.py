@@ -101,7 +101,8 @@ def main():
     gemm_shapes = []
     for m in token_counts:
         gemm_shapes.extend([
-            (f"Attn QKV/Out (M={m})", m, dim, dim),
+            (f"Attn Out/Q   (M={m})", m, dim, dim),
+            (f"Fused QKV    (M={m})", m, dim, 3 * dim),
             (f"MLP Up       (M={m})", m, dim, d_ff),
             (f"MLP Down     (M={m})", m, d_ff, dim),
             (f"LoRA Down    (M={m})", m, dim, rank),
@@ -109,7 +110,10 @@ def main():
             (f"LoRA MLP Up  (M={m})", m, rank, d_ff),
         ])
     for mc in ctx_counts:
-        gemm_shapes.append((f"CrossAttn KV (M={mc})", mc, ctx_dim, dim))
+        gemm_shapes.extend([
+            (f"CrossAttn KV (M={mc})", mc, ctx_dim, dim),
+            (f"Fused C-KV   (M={mc})", mc, ctx_dim, 2 * dim),
+        ])
 
     print(
         f"[ROCm TunableOp] 开始离线预调优: arch={arch}, dtype={args.dtype}, "

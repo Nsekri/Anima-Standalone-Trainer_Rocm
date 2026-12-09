@@ -57,4 +57,6 @@ Although `train_network.py` supports SDXL via `strategy_sd.py`, it does not util
 - `library/strategy_sd.py`: Required by `train_network.py` (parent class of `AnimaNetworkTrainer`).
 - `library/train_util.py`: Core utility library.
 - `library/anima_*.py`: Core Anima files.
+- `library/rocm_utils.py`: AMD ROCm runtime detection, MSVC discovery, Inductor cache/config, and TunableOp management.
+- `library/rocm_fp8.py`: RDNA 4 / SM89+ OCP FP8 (`torch._scaled_mm`) frozen backbone acceleration.
 - `library/fp8_optimization_utils.py`: Used by `lora_utils.py`.

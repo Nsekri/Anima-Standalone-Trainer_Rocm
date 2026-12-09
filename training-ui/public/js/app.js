@@ -409,7 +409,10 @@ function populateConfig(config) {
   $("cfg-grad-acc").value = t.gradient_accumulation_steps ?? 1;
   $("cfg-gradient-checkpointing").checked = t.gradient_checkpointing ?? true;
   if ($("cfg-gc-ratio")) {
-    $("cfg-gc-ratio").value = String(t.gradient_checkpointing_ratio ?? 1.0);
+    const gcVal = Number(t.gradient_checkpointing_ratio ?? 1.0);
+    // 兼容 TOML 将 1.0 序列化为整数 1 导致无法匹配 "1.0" option 的情况
+    const gcStr = Number.isFinite(gcVal) ? (gcVal >= 1 ? "1.0" : String(gcVal)) : "1.0";
+    $("cfg-gc-ratio").value = gcStr;
   }
   $("cfg-flash-attn").checked = t.flash_attn ?? true;
   $("cfg-torch-compile").checked = t.torch_compile ?? false;
